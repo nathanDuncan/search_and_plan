@@ -84,9 +84,9 @@ env_2c = {
 environments = {
     '1_l25': env_1_l25,
     '1_l4': env_1_l4,
-    '2a': env_2a,
-    '2b': env_2b,
-    '2c': env_2c,
+    'Bug-Trap 1': env_2a,
+    'Bug-Trap 2': env_2b,
+    'Bug-Trap 3': env_2c,
 }
 
 class Environment:

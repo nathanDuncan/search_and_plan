@@ -39,6 +39,7 @@ class RRTStarPlanner(RRTPlanner):
         first_solution_iter = None
         first_solution_length = None
         length_history = {}
+        tree_snapshots = {}
         
         ### Initialization ###
         self.goal = (gx, gy)
@@ -50,7 +51,7 @@ class RRTStarPlanner(RRTPlanner):
         self.V = [start]
 
         ### Line 2 ###
-        for i in range(2500):
+        for i in range(2501):
 
             ### Line 3 ### 
             point_rand = self.Sample(self.eps)
@@ -64,7 +65,7 @@ class RRTStarPlanner(RRTPlanner):
             ### Line 6 ###
             if self.IsEdgeValid(v_nearest, point_new):
 
-                neighbours = self.Near(V, point_new)
+                neighbours = self.Near(point_new)
 
                 ### Line 7 ###
                 v_best = v_nearest
@@ -78,7 +79,7 @@ class RRTStarPlanner(RRTPlanner):
 
                 ### Line 8 and 9 ###
                 # Do I need an is edge valid here?
-                v_new = self.Vertex(point_new[0], point_new[1])
+                v_new = self.Vertex(point_new[0], point_new[1], cost=min_cost)
                 v_new.parent = v_best
                 self.V.append(v_new)
 
@@ -113,9 +114,22 @@ class RRTStarPlanner(RRTPlanner):
                         goal_node.cost = total_goal_cost
 
             # Log solution length every 500 iterations
-            if i % self.log_interval == 0:
+            # Log solution length and snapshot at checkpoints (500, 1000, 2500)
+            if i in (500, 1000, 2500):
                 current_len = goal_node.cost if goal_node is not None else None
                 length_history[i] = current_len
+
+                # Save edge & path snapshot for plotting the example tree
+                edges = [((n.x, n.parent.x), (n.y, n.parent.y)) for n in self.V if n.parent is not None]
+                px, py = [], []
+                curr_snap = goal_node
+                while curr_snap is not None:
+                    px.append(curr_snap.x)
+                    py.append(curr_snap.y)
+                    curr_snap = curr_snap.parent
+                px.reverse()
+                py.reverse()
+                tree_snapshots[i] = {'edges': edges, 'path_x': px, 'path_y': py}
 
             # Animate search tree
             if self.show_animation:
@@ -126,8 +140,8 @@ class RRTStarPlanner(RRTPlanner):
         path_length = 0.0
 
         if goal_node is not None:
-        path_length = goal_node.cost
-        curr = goal_node
+            path_length = goal_node.cost
+            curr = goal_node
         while curr is not None:
             rx.append(curr.x)
             ry.append(curr.y)
@@ -142,14 +156,15 @@ class RRTStarPlanner(RRTPlanner):
             'first_solution_iter': first_solution_iter,
             'first_solution_length': first_solution_length,
             'length_history': length_history,
+            'tree_snapshots': tree_snapshots
         }
 
         if self.show_animation:
-        self.draw_graph()
-        if rx:
-            plt.plot(rx, ry, '-r', linewidth=2.5, label='Path')
-        plt.legend(loc='upper right')
-        plt.show()
+            self.draw_graph()
+            if rx:
+                plt.plot(rx, ry, '-r', linewidth=2.5, label='Path')
+            plt.legend(loc='upper right')
+            plt.show()
 
         return rx, ry, stats
 
@@ -162,7 +177,7 @@ class RRTStarPlanner(RRTPlanner):
 
         n = 2
 
-        # aso guarentee (lecture8_handout slide 35)
+        # asao guarentee (lecture8_handout slide 35)
         k = math.e * (1.0 + 1.0 / n) * math.log(num_vertices)
         k = math.ceil(k)
 

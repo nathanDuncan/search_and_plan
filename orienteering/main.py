@@ -8,6 +8,7 @@ from environment import (
     generate_pois,
 )
 from greedy_planner import GreedyNBVSolver
+from ILP_Solver import ILPSolver
 
 
 def main():
@@ -55,7 +56,8 @@ def main():
     )
 
     # 4. Solve with Greedy NBV + Approx-TSP
-    solver = GreedyNBVSolver(problem, mode=planner_mode)
+    # solver = GreedyNBVSolver(problem, mode=planner_mode)
+    solver = ILPSolver(problem)
     full_path, selected_nodes, tour_len = solver.solve(budget=travel_budget)
     final_cov = problem.path_coverage(full_path)
 
