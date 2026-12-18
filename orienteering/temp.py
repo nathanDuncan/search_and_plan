@@ -1,140 +1,239 @@
-import cvxpy as cp
-import numpy as np
-import time
+import argparse
+import json
+from pathlib import Path
+from typing import Dict, Any, Optional
+
+from environment import (
+    ConicSensorModel,
+    InspectionGraph,
+    InspectionProblem,
+    animate_inspection,
+    euclidean_distance,
+    generate_camera_vertices,
+    generate_pois,
+)
+from greedy_planner import GreedyNBVSolver
+from ilp_solver import ILPSolver
 
 
-class ILPSolver():
-    def __init__(self, problem):
-        init_start = time.perf_counter()
+DIST_LABELS = {
+    "uniform_grid": "Uniform",
+    "random": "Random",
+    "gaussian_clusters": "Cluster",
+}
 
-        self.problem = problem
-        self.N = len(problem.graph.vertices)
+SOLVER_LABELS = {
+    "greedy": "Greedy",
+    "ilp": "ILP",
+}
 
-        self.arcs = []
-        for u in problem.graph.edges:
-            for v in problem.graph.edges[u]:
-                self.arcs.append((u, v))
 
-        self.M = len(self.arcs)
+def build_result_filename(
+    solver: str,
+    num_nodes: int,
+    vert_dist: str,
+    num_pois: int,
+    poi_dist: str,
+    budget: float,
+    trial: int,
+) -> str:
+    b_str = f"{int(budget)}" if float(budget).is_integer() else f"{budget:.1f}"
+    return (
+        f"{SOLVER_LABELS[solver]}"
+        f"-Vert-{num_nodes}-{DIST_LABELS[vert_dist]}"
+        f"-POI-{num_pois}-{DIST_LABELS[poi_dist]}"
+        f"-B-{b_str}"
+        f"-Trial-{trial:03d}.json"
+    )
 
-        self.r = np.zeros(self.M)
-        for m, (u, v) in enumerate(self.arcs):
-            self.r[m] = problem.graph.edges[u][v]
 
-        self.f = np.zeros(self.N)
-        for n, coverage in enumerate(problem.coverage_sets):
-            self.f[n] = len(coverage)
+def run_experiment(
+    solver_type: str = "greedy",
+    num_nodes: int = 81,
+    vert_dist: str = "uniform_grid",
+    num_pois: int = 400,
+    poi_dist: str = "uniform_grid",
+    budget: float = 160.0,
+    trial: int = 0,
+    k_neighbors: int = 6,
+    flight_height: float = 10.0,
+    fov_half_angle_deg: float = 30.0,
+    bounds: tuple = (0.0, 50.0, 0.0, 50.0),
+    num_clusters: int = 4,
+    cluster_std: float = 4.0,
+    time_limit: float = 300.0,
+    output_dir: str = "results",
+    visualize: bool = False,
+    save_video_path: Optional[str] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    # Paired deterministic seeds per trial so both solvers see the exact same environment
+    poi_seed = 1000 + trial
+    vert_seed = 2000 + trial
 
-        self.A_in = np.zeros((self.N, self.M))
-        self.A_out = np.zeros((self.N, self.M))
+    # 1. Generate POIs
+    pois = generate_pois(
+        num_pois=num_pois,
+        bounds=bounds,
+        method=poi_dist,
+        num_clusters=num_clusters,
+        cluster_std=cluster_std,
+        seed=poi_seed,
+    )
 
-        for m, (u, v) in enumerate(self.arcs):
-            self.A_out[u][m] = 1
-            self.A_in[v][m] = 1
+    # 2. Generate camera vertices and k-NN graph
+    vertices = generate_camera_vertices(
+        num_nodes=num_nodes,
+        bounds=bounds,
+        height=flight_height,
+        method=vert_dist,
+        seed=vert_seed,
+    )
+    graph = InspectionGraph(vertices=vertices)
+    graph.connect_knn(k=k_neighbors, dist_fn=euclidean_distance)
 
-        self.T = np.diag(self.r)
+    # 3. Assemble problem
+    sensor = ConicSensorModel(fov_half_angle_deg=fov_half_angle_deg)
+    problem = InspectionProblem(
+        graph=graph,
+        pois=pois,
+        sensor=sensor,
+        dist_fn=euclidean_distance,
+        start_idx=0,
+    )
 
-        self.R = problem.start_idx
+    # 4. Solve
+    if solver_type == "greedy":
+        solver = GreedyNBVSolver(problem, mode="reward")
+        full_path, selected_nodes, tour_len = solver.solve(budget=budget)
+        status = "optimal"
+        ilp_objective = None
+    elif solver_type == "ilp":
+        solver = ILPSolver(problem)
+        full_path, selected_nodes, tour_len = solver.solve(
+            budget=budget, time_limit=time_limit
+        )
+        status = getattr(solver, "status", "unknown")
+        ilp_objective = getattr(solver, "objective_value", None)
+    else:
+        raise ValueError(f"Unknown solver_type: '{solver_type}'")
 
-        self.R_prime = [
-            n for n in range(self.N) if n != self.R
-        ]
+    final_cov = problem.path_coverage(full_path)
+    actual_pois = len(pois)
+    actual_nodes = len(vertices)
+    cov_count = len(final_cov)
+    cov_pct = (100.0 * cov_count / actual_pois) if actual_pois > 0 else 0.0
 
-        # Statistics
-        self.num_nodes = self.N
-        self.num_arcs = self.M
-        self.num_selected_nodes = 0
-        self.num_active_arcs = 0
-        self.objective_value = 0.0
-        self.solver_status = None
+    result = {
+        "solver": solver_type,
+        "solver_label": SOLVER_LABELS[solver_type],
+        "trial": trial,
+        "poi_seed": poi_seed,
+        "vert_seed": vert_seed,
+        "num_nodes_requested": num_nodes,
+        "num_nodes_actual": actual_nodes,
+        "vert_dist": vert_dist,
+        "num_pois_requested": num_pois,
+        "num_pois_actual": actual_pois,
+        "poi_dist": poi_dist,
+        "k_neighbors": k_neighbors,
+        "budget": budget,
+        "time_limit_s": time_limit if solver_type == "ilp" else None,
+        "status": status,
+        "ilp_objective": ilp_objective,
+        "selected_viewpoints": len(selected_nodes),
+        "expanded_path_steps": len(full_path),
+        "path_length_m": float(tour_len),
+        "budget_utilization_pct": (100.0 * tour_len / budget) if budget > 0 else 0.0,
+        "pois_covered": cov_count,
+        "coverage_pct": cov_pct,
+        "init_time_s": float(getattr(solver, "init_time_s", 0.0)),
+        "solve_time_s": float(getattr(solver, "solve_time_s", 0.0)),
+        "total_time_s": float(getattr(solver, "total_time_s", 0.0)),
+    }
 
-        # Timing
-        self.init_time_s = time.perf_counter() - init_start
-        self.solve_time_s = 0.0
-        self.total_time_s = 0.0
+    # 5. Save JSON
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fname = build_result_filename(
+        solver=solver_type,
+        num_nodes=num_nodes,
+        vert_dist=vert_dist,
+        num_pois=num_pois,
+        poi_dist=poi_dist,
+        budget=budget,
+        trial=trial,
+    )
+    out_path = out_dir / fname
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
 
-    def solve(self, budget):
-
-        total_start = time.perf_counter()
-
-        solve_start = time.perf_counter()
-
-        self.U = np.diag(budget - self.r)
-
-        # Decision variables
-        x = cp.Variable(self.M, boolean=True)
-        y = cp.Variable(self.N, boolean=True)
-        g = cp.Variable(self.M, nonneg=True)
-
-        # Objective
-        objective = cp.Maximize(self.f.T @ y)
-
-        # Constraints
-        A_out_R = self.A_out[self.R, :]
-        A_out_R_prime = self.A_out[self.R_prime, :]
-        A_in_R_prime = self.A_in[self.R_prime, :]
-        y_R_prime = y[self.R_prime]
-
-        constraints = [
-            self.r.T @ x <= budget,
-            A_out_R @ x >= 1.0,
-            self.A_out @ x == self.A_in @ x,
-            A_out_R_prime @ x >= y_R_prime,
-            A_out_R_prime @ g - A_in_R_prime @ g
-                == A_in_R_prime @ self.T @ x,
-            g <= self.U @ x
-        ]
-
-        # Solve optimization problem
-        prob = cp.Problem(objective, constraints)
-        prob.solve(solver=cp.SCIPY)
-
-        self.solve_time_s = time.perf_counter() - solve_start
-
-        self.solver_status = prob.status
-        self.objective_value = (
-            float(prob.value) if prob.value is not None else 0.0
+    if not quiet:
+        print(f"Saved: {out_path}")
+        print(
+            f"Solver: {solver_type} | Status: {status} | "
+            f"Covered: {cov_count}/{actual_pois} ({cov_pct:.1f}%) | "
+            f"Length: {tour_len:.2f}/{budget:.2f} m | "
+            f"Total time: {result['total_time_s']:.3f} s"
         )
 
-        print(f"ILP Status: {self.solver_status}")
-        print(f"ILP Objective: {self.objective_value:.2f}")
-
-        if x.value is None or y.value is None:
-            self.total_time_s = time.perf_counter() - total_start
-            raise ValueError("The ILP solver did not find a feasible solution.")
-
-        # Extract selected nodes
-        selected = [
-            n for n in range(self.N)
-            if y.value[n] > 0.5
-        ]
-
-        self.num_selected_nodes = len(selected)
-
-        # Collect active outbound arcs
-        adj = {}
-
-        for m, (u, v) in enumerate(self.arcs):
-            if x.value[m] > 0.5:
-                adj.setdefault(u, []).append(v)
-
-        self.num_active_arcs = int(np.sum(x.value > 0.5))
-
-        # Trace full path starting from root
-        full_path = [self.R]
-        curr = self.R
-
-        while curr in adj and adj[curr]:
-            nxt = adj[curr].pop()
-            full_path.append(nxt)
-            curr = nxt
-
-        # Calculate tour length
-        current_len = float(
-            self.problem.path_length(full_path)
+    if visualize or save_video_path is not None:
+        animate_inspection(
+            problem,
+            full_path,
+            bounds,
+            interval_ms=1000,
+            save_path=save_video_path,
+            show=visualize,
         )
 
-        # Total execution time
-        self.total_time_s = time.perf_counter() - total_start
+    return result
 
-        return full_path, selected, current_len
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run a single orienteering experiment.")
+    parser.add_argument("--solver", choices=["greedy", "ilp"], default="greedy")
+    parser.add_argument("--num-nodes", type=int, default=81)
+    parser.add_argument(
+        "--vert-dist",
+        choices=["uniform_grid", "random"],
+        default="uniform_grid",
+    )
+    parser.add_argument("--num-pois", type=int, default=400)
+    parser.add_argument(
+        "--poi-dist",
+        choices=["uniform_grid", "random", "gaussian_clusters"],
+        default="uniform_grid",
+    )
+    parser.add_argument("--budget", type=float, default=160.0)
+    parser.add_argument("--trial", type=int, default=0)
+    parser.add_argument("--k-neighbors", type=int, default=6)
+    parser.add_argument("--flight-height", type=float, default=10.0)
+    parser.add_argument("--fov", type=float, default=30.0)
+    parser.add_argument("--time-limit", type=float, default=300.0)
+    parser.add_argument("--output-dir", type=str, default="results")
+    parser.add_argument("--visualize", action="store_true")
+    parser.add_argument("--save-video", type=str, default=None)
+    parser.add_argument("--quiet", action="store_true")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    run_experiment(
+        solver_type=args.solver,
+        num_nodes=args.num_nodes,
+        vert_dist=args.vert_dist,
+        num_pois=args.num_pois,
+        poi_dist=args.poi_dist,
+        budget=args.budget,
+        trial=args.trial,
+        k_neighbors=args.k_neighbors,
+        flight_height=args.flight_height,
+        fov_half_angle_deg=args.fov,
+        time_limit=args.time_limit,
+        output_dir=args.output_dir,
+        visualize=args.visualize,
+        save_video_path=args.save_video,
+        quiet=args.quiet,
+    )
